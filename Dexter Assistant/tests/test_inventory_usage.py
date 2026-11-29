@@ -457,7 +457,7 @@ const row = (id, begin, end, usage, avg, covered) => ({
     product_number: id, description: id, group: '',
     window_start: '2026-01-01', window_end: '2026-01-03',
     beginning_inventory: begin, ending_inventory: end, total_orders: 2,
-    usage, avg_8day_usage_4w: avg, avg_daily_usage_4w: avg,
+    usage, avg_8day_usage_4w: avg, avg_daily_usage_4w: avg === null ? null : avg / 2,
     usage_summary: {covered_days: covered, unavailable_days: 2 - covered, assumed_zero_days: 0}
 });
 const data = {location: 'Alice', start_date: '2026-01-01', end_date: '2026-01-02',
@@ -475,12 +475,22 @@ context.displayWeeklyUsageReport(data);
 if (!container.innerHTML.includes('Windows Used:</strong> 1') ||
     !container.innerHTML.includes('Product-window rows omitted:</strong> 2') ||
     container.innerHTML.includes('undefined')) throw Error('bad window counts');
-if (cells('missing').slice(6).join('|') !== '0|—|2|—|—|—|—') throw Error('missing displayed as zero');
-if (cells('zero').slice(6).join('|') !== '0|0|2|0|0|0|0') throw Error('valid zero lost');
-if (cells('partial')[10] !== '—') throw Error('partial usage shown as full total');
+function checkHeaders() {
+    const header = container.innerHTML.match(/<thead><tr[^>]*>([\s\S]*?)<\/tr>/)[1];
+    const names = [...header.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map(match => match[1]);
+    if (names.slice(0, 5).join('|') !== 'Product #|Description|Avg 8-Day (Latest 4w)|Avg Daily (Latest 4w)|Group') {
+        throw Error('wrong column order: ' + names.join('|'));
+    }
+}
+checkHeaders();
+if (cells('missing').slice(2).join('|') !== '—|—||1|2026-01-01|2026-01-03|0|—|2|—|—') throw Error('missing displayed as zero');
+if (cells('zero').slice(2).join('|') !== '0|0||1|2026-01-01|2026-01-03|0|0|2|0|0') throw Error('valid zero lost');
+if (cells('partial').slice(2).join('|') !== '0.5|0.25||1|2026-01-01|2026-01-03|0|3|2|2|—') throw Error('summary values misaligned');
 context.currentWeeklyUsageView = 'raw';
 context.displayWeeklyUsageReport(data);
-if (cells('missing').slice(5).join('|') !== '0|—|2|—|—|—|—') throw Error('raw missing displayed as zero');
+checkHeaders();
+if (cells('missing').slice(2).join('|') !== '—|—||2026-01-01|2026-01-03|0|—|2|—|—') throw Error('raw missing displayed as zero');
+if (cells('partial').slice(2).join('|') !== '0.5|0.25||2026-01-01|2026-01-03|0|3|2|2|1') throw Error('raw values misaligned');
 data.windows_used = [{}, {}];
 data.windows_skipped = [{window_start: '2026-01-01', window_end: '2026-01-02'}];
 context.displayWeeklyUsageReport(data);

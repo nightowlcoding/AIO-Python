@@ -3122,6 +3122,28 @@ def _rewrite_weekly_usage_display(payload: str) -> str:
         if old not in display:
             logging.warning("Weekly usage display patch did not find %r", old)
         display = display.replace(old, new)
+
+    description_header = """html += '<th style="padding: 8px; border: 1px solid #dee2e6; text-align: left;">Description</th>';"""
+    average_headers = (
+        """html += '<th style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">Avg 8-Day (Latest 4w)</th>';""",
+        """html += '<th style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">Avg Daily (Latest 4w)</th>';""",
+    )
+    description_cell = """html += '<td style="padding: 8px; border: 1px solid #dee2e6;">' + escapeHtml(item.description || '') + '</td>';"""
+    average_cells = (
+        """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right; font-weight: 600; background:#eef7ff;">' + formatWeeklyUsageNumber(item.avg_8day_usage_4w) + '</td>';""",
+        """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">' + formatWeeklyUsageNumber(item.avg_daily_usage_4w, 4) + '</td>';""",
+    )
+    if (display.count(description_header) == 1
+            and all(display.count(header) == 1 for header in average_headers)
+            and display.count(description_cell) == 2
+            and all(display.count(cell) == 2 for cell in average_cells)):
+        for line in average_headers + average_cells:
+            display = display.replace(line, "")
+        display = display.replace(description_header, description_header + "\n            " + "\n            ".join(average_headers))
+        display = display.replace(description_cell, description_cell + "\n                    " + "\n                    ".join(average_cells))
+    else:
+        logging.warning("Weekly usage display patch could not move average columns")
+
     payload = payload[:start] + display + payload[end:]
     return payload.replace(
         "Weekly Usage (Sun → Following Mon, 8 Days)",
