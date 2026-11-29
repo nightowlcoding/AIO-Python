@@ -6921,6 +6921,8 @@ def _proxy(name: str, path: str) -> ResponseReturnValue:
         "content-length",
         "connection",
         "accept-encoding",
+        "x-dexter-company-id",
+        "x-dexter-company-name",
     }
     forward_headers = {
         k: v for k, v in request.headers.items() if k.lower() not in excluded_req_headers

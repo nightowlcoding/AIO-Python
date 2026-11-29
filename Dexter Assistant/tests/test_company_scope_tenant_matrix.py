@@ -4,6 +4,7 @@ import logging
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 DEXTER_ROOT = Path(__file__).resolve().parents[1]
 if str(DEXTER_ROOT) not in sys.path:
@@ -22,6 +23,39 @@ class _ListHandler(logging.Handler):
 
 
 class TenantScopeMatrixTests(unittest.TestCase):
+    def test_proxy_replaces_untrusted_company_headers(self) -> None:
+        from tests._dexter_test_harness import load_dexter_module
+
+        module = load_dexter_module()
+        upstream = Mock(status_code=200, headers={"Content-Type": "application/json"}, content=b"{}")
+        manager = Mock()
+        manager.resolve_name.return_value = "ic3"
+        manager.is_running.return_value = True
+        manager.get_base_url.return_value = "http://127.0.0.1:5001"
+        headers = {"X-Dexter-Company-Id": "999", "X-Dexter-Company-Name": "Spoofed"}
+        with module.app.test_request_context("/app/ic3/api/test", headers=headers), \
+             patch.object(module, "MANAGER", manager), \
+             patch.object(module, "_is_proxy_location_scope_violation", return_value=False), \
+             patch.object(module, "_effective_company_scope", return_value=7), \
+             patch.object(module, "_get_company_by_id", return_value={"name": "Big House Burgers"}), \
+             patch.object(module, "_selected_restaurant_record_for_scope", return_value=None), \
+             patch.object(module.requests, "request", return_value=upstream) as send:
+            module._proxy("ic3", "api/test")
+            forwarded = send.call_args.kwargs["headers"]
+            self.assertEqual(forwarded["X-Dexter-Company-Id"], "7")
+            self.assertEqual(forwarded["X-Dexter-Company-Name"], "Big House Burgers")
+
+        with module.app.test_request_context("/app/ic3/api/test", headers=headers), \
+             patch.object(module, "MANAGER", manager), \
+             patch.object(module, "_is_proxy_location_scope_violation", return_value=False), \
+             patch.object(module, "_effective_company_scope", return_value=None), \
+             patch.object(module, "_selected_restaurant_record_for_scope", return_value=None), \
+             patch.object(module.requests, "request", return_value=upstream) as send:
+            module._proxy("ic3", "api/test")
+            forwarded = {key.lower(): value for key, value in send.call_args.kwargs["headers"].items()}
+            self.assertNotIn("x-dexter-company-id", forwarded)
+            self.assertNotIn("x-dexter-company-name", forwarded)
+
     def test_header_company_wins_over_session_company(self) -> None:
         scope = resolve_tenant_scope(
             {

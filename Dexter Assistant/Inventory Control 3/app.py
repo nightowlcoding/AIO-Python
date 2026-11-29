@@ -2,6 +2,7 @@ from flask import jsonify, request
 from pathlib import Path
 from collections import defaultdict
 from bisect import bisect_left, bisect_right
+from contextlib import closing
 from html import escape as _html_escape, unescape as _html_unescape
 import csv
 import io
@@ -11,7 +12,9 @@ import marshal
 import logging
 import os
 import re
+import sqlite3
 import sys
+from decimal import Decimal, ROUND_CEILING
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from datetime import date, datetime, timedelta
@@ -2279,6 +2282,13 @@ PRODUCT_DETAIL_SCRIPT = r"""
         html += '<div style="border:1px solid #dbe4ef; border-radius:10px; padding:10px; background:#fff;"><div style="font-size:12px;color:#64748b;">Package Size</div><div style="font-weight:700;">' + escapeHtml(product.package_size || '-') + '</div></div>';
         html += '</div>';
 
+        html += '<div style="display:flex; align-items:end; gap:8px; flex-wrap:wrap; margin-bottom:12px;">';
+        html += '<div><label for="ic3UnitsPerCase" style="display:block; font-size:12px; color:#64748b;">Units per case (company-wide)</label>';
+        html += '<input id="ic3UnitsPerCase" type="number" min="1" max="2147483647" step="1" value="' + escapeHtml(product.units_per_case == null ? '' : product.units_per_case) + '" placeholder="Not set" style="padding:6px 8px; border:1px solid #cbd5e1; border-radius:6px; width:150px;"' + (product.unit_conversion_scope_available ? '' : ' disabled') + ' /></div>';
+        html += '<button class="btn" id="ic3SaveUnitsPerCase" style="background:#2563eb; color:white;"' + (product.unit_conversion_scope_available ? '' : ' disabled') + '>Save Units per Case</button>';
+        html += '<span id="ic3UnitsPerCaseStatus" style="font-size:12px; color:#374151;">' + (product.unit_conversion_scope_available ? 'Leave blank to remove; regenerate the report after saving.' : 'Select a company to set a conversion.') + '</span>';
+        html += '</div>';
+
         html += '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;">';
         html += '<button class="btn ic3LocationScopeBtn" data-scope="current" style="background:' + (state.locationScope === 'current' ? '#1f2937' : '#e5e7eb') + '; color:' + (state.locationScope === 'current' ? '#fff' : '#111827') + ';">Current Location</button>';
         html += '<button class="btn ic3LocationScopeBtn" data-scope="all" style="background:' + (state.locationScope === 'all' ? '#1f2937' : '#e5e7eb') + '; color:' + (state.locationScope === 'all' ? '#fff' : '#111827') + ';">All Locations</button>';
@@ -2499,6 +2509,32 @@ PRODUCT_DETAIL_SCRIPT = r"""
             event.preventDefault();
             const nextWindow = String(windowBtn.dataset.window || 'week').trim();
             loadProductDetail(state.productNumber, nextWindow);
+            return;
+        }
+
+        if (event.target && event.target.id === 'ic3SaveUnitsPerCase') {
+            event.preventDefault();
+            const input = document.getElementById('ic3UnitsPerCase');
+            const status = document.getElementById('ic3UnitsPerCaseStatus');
+            if (!state.productNumber || !input) return;
+            const value = input.value.trim();
+            if (value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 2147483647)) {
+                if (status) status.textContent = 'Enter a positive whole number, or leave blank to remove.';
+                return;
+            }
+            event.target.disabled = true;
+            if (status) status.textContent = 'Saving...';
+            postJson('/api/products/update-units-per-case', {
+                product_number: state.productNumber,
+                units_per_case: value || null,
+            }).then(() => {
+                showToast('Units per case saved. Regenerate the weekly report to update it.', 'success');
+                loadProductDetail(state.productNumber, state.windowKey);
+            }).catch((error) => {
+                if (status) status.textContent = 'Error: ' + error.message;
+                showToast('Units per case update failed: ' + error.message, 'error');
+                event.target.disabled = false;
+            });
             return;
         }
 
@@ -3082,7 +3118,10 @@ def _rewrite_weekly_usage_display(payload: str) -> str:
         ("avg_8day_usage_4w: Number(item.avg_8day_usage_4w || item.avg_weekly_usage_4w || 0),",
          "avg_8day_usage_4w: item.avg_8day_usage_4w,"),
         ("avg_daily_usage_4w: Number(item.avg_daily_usage_4w || 0),",
-         "avg_daily_usage_4w: item.avg_daily_usage_4w,\n                        unavailable_days: 0,\n                        assumed_zero_days: 0,"),
+         "avg_daily_usage_4w: item.avg_daily_usage_4w,\n"
+         "                        avg_8day_units_4w: item.avg_8day_units_4w,\n"
+         "                        avg_daily_units_4w: item.avg_daily_units_4w,\n"
+         "                        unavailable_days: 0,\n                        assumed_zero_days: 0,"),
         ("summary.total_usage += Number(item.usage || 0);",
          "summary.total_usage += Number(item.usage ?? 0);\n                summary.unavailable_days += Number(item.usage_summary?.unavailable_days ?? 0);\n                summary.assumed_zero_days += Number(item.usage_summary?.assumed_zero_days ?? 0);"),
         ("summary.ending_inventory = Number(item.ending_inventory || 0);",
@@ -3090,11 +3129,13 @@ def _rewrite_weekly_usage_display(payload: str) -> str:
         ("summary.avg_8day_usage_4w = Number(item.avg_8day_usage_4w || item.avg_weekly_usage_4w || 0);",
          "summary.avg_8day_usage_4w = item.avg_8day_usage_4w;"),
         ("summary.avg_daily_usage_4w = Number(item.avg_daily_usage_4w || 0);",
-         "summary.avg_daily_usage_4w = item.avg_daily_usage_4w;"),
+         "summary.avg_daily_usage_4w = item.avg_daily_usage_4w;\n"
+         "                summary.avg_8day_units_4w = item.avg_8day_units_4w;\n"
+         "                summary.avg_daily_units_4w = item.avg_daily_units_4w;"),
         ("            let html = '<div style=\"background: #f8f9fa;",
          "            summarizedRows.forEach(item => {\n"
          "                const latest = (data.latest_averages || {})[item.product_number];\n"
-         "                if (latest) { item.avg_8day_usage_4w = latest.avg_8day_usage_4w; item.avg_daily_usage_4w = latest.avg_daily_usage_4w; item.assumed_zero_days = latest.assumed_zero_days; }\n"
+         "                if (latest) { item.avg_8day_usage_4w = latest.avg_8day_usage_4w; item.avg_daily_usage_4w = latest.avg_daily_usage_4w; item.avg_8day_units_4w = latest.avg_8day_units_4w; item.avg_daily_units_4w = latest.avg_daily_units_4w; item.assumed_zero_days = latest.assumed_zero_days; }\n"
          "                if (item.unavailable_days) item.total_usage = null;\n"
          "            });\n"
          "            let html = '<div style=\"background: #f8f9fa;"),
@@ -3133,14 +3174,22 @@ def _rewrite_weekly_usage_display(payload: str) -> str:
         """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right; font-weight: 600; background:#eef7ff;">' + formatWeeklyUsageNumber(item.avg_8day_usage_4w) + '</td>';""",
         """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">' + formatWeeklyUsageNumber(item.avg_daily_usage_4w, 4) + '</td>';""",
     )
+    unit_headers = (
+        """html += '<th style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">Avg 8-Day Units</th>';""",
+        """html += '<th style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">Avg Daily Units</th>';""",
+    )
+    unit_cells = (
+        """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">' + formatWeeklyUsageNumber(item.avg_8day_units_4w, 0) + '</td>';""",
+        """html += '<td style="padding: 8px; border: 1px solid #dee2e6; text-align: right;">' + formatWeeklyUsageNumber(item.avg_daily_units_4w, 0) + '</td>';""",
+    )
     if (display.count(description_header) == 1
             and all(display.count(header) == 1 for header in average_headers)
             and display.count(description_cell) == 2
             and all(display.count(cell) == 2 for cell in average_cells)):
         for line in average_headers + average_cells:
             display = display.replace(line, "")
-        display = display.replace(description_header, description_header + "\n            " + "\n            ".join(average_headers))
-        display = display.replace(description_cell, description_cell + "\n                    " + "\n                    ".join(average_cells))
+        display = display.replace(description_header, description_header + "\n            " + "\n            ".join(average_headers + unit_headers))
+        display = display.replace(description_cell, description_cell + "\n                    " + "\n                    ".join(average_cells + unit_cells))
     else:
         logging.warning("Weekly usage display patch could not move average columns")
 
@@ -3677,6 +3726,65 @@ def _usage_daily_summary(daily_rows, ignore_negative=False):
     }
 
 
+def _unit_conversion_company_id():
+    value = str(request.headers.get("X-Dexter-Company-Id") or "").strip()
+    return int(value) if value.isascii() and value.isdigit() and int(value) > 0 else None
+
+
+def _unit_conversion_factors():
+    company_id = _unit_conversion_company_id()
+    if company_id is None:
+        return {}
+    path = ROOT / "data" / "unit_conversions.sqlite3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS unit_conversions "
+            "(company_id INTEGER NOT NULL, product_number TEXT NOT NULL, units_per_case INTEGER NOT NULL, "
+            "PRIMARY KEY (company_id, product_number))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS unit_conversion_seeds "
+            "(company_id INTEGER NOT NULL, seed TEXT NOT NULL, PRIMARY KEY (company_id, seed))"
+        )
+        if str(request.headers.get("X-Dexter-Company-Name") or "").strip() == "Big House Burgers":
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO unit_conversion_seeds VALUES (?, ?)",
+                (company_id, "margarine-3264931"),
+            ).rowcount
+            if inserted:
+                db.execute(
+                    "INSERT OR IGNORE INTO unit_conversions VALUES (?, ?, ?)",
+                    (company_id, "3264931", 6),
+                )
+        return dict(db.execute(
+            "SELECT product_number, units_per_case FROM unit_conversions WHERE company_id = ?",
+            (company_id,),
+        ))
+
+
+def _set_unit_conversion_factor(company_id, product_number, factor):
+    _unit_conversion_factors()
+    with closing(sqlite3.connect(ROOT / "data" / "unit_conversions.sqlite3", timeout=30)) as db, db:
+        if factor is None:
+            db.execute(
+                "DELETE FROM unit_conversions WHERE company_id = ? AND product_number = ?",
+                (company_id, product_number),
+            )
+        else:
+            db.execute(
+                "INSERT INTO unit_conversions VALUES (?, ?, ?) "
+                "ON CONFLICT(company_id, product_number) DO UPDATE SET units_per_case = excluded.units_per_case",
+                (company_id, product_number, factor),
+            )
+
+
+def _unit_usage_average(average, factor):
+    if average is None or factor is None:
+        return None
+    return int((Decimal(str(average)) * factor).to_integral_value(rounding=ROUND_CEILING))
+
+
 def _register_usage_reports_endpoints(flask_app) -> None:
     if flask_app is None:
         return
@@ -3838,6 +3946,11 @@ def _register_usage_reports_endpoints(flask_app) -> None:
         if not isinstance(products, list):
             products = []
 
+        try:
+            unit_factors = _unit_conversion_factors()
+        except (OSError, sqlite3.Error):
+            logging.exception("Failed to load company unit conversions")
+            return jsonify({"success": False, "message": "Unable to load unit conversions."}), 503
         days_back_to_sunday = (start_day.weekday() + 1) % 7
         first_sunday = start_day - timedelta(days=days_back_to_sunday)
 
@@ -3925,10 +4038,17 @@ def _register_usage_reports_endpoints(flask_app) -> None:
                 )
                 avg_daily_usage = trailing_summary["avg_daily_usage"]
                 avg_weekly_usage = avg_daily_usage * 7.0 if avg_daily_usage is not None else None
+                avg_8day_display = round(avg_daily_usage * 8, 2) if avg_daily_usage is not None else None
+                avg_daily_display = round(avg_daily_usage, 4) if avg_daily_usage is not None else None
+                factor = unit_factors.get(product_num)
+                avg_8day_units = _unit_usage_average(avg_8day_display, factor)
+                avg_daily_units = _unit_usage_average(avg_daily_display, factor)
                 assumed_days_by_product[product_num] += usage_summary["assumed_zero_days"]
                 latest_averages[product_num] = {
-                    "avg_8day_usage_4w": round(avg_daily_usage * 8, 2) if avg_daily_usage is not None else None,
-                    "avg_daily_usage_4w": round(avg_daily_usage, 4) if avg_daily_usage is not None else None,
+                    "avg_8day_usage_4w": avg_8day_display,
+                    "avg_daily_usage_4w": avg_daily_display,
+                    "avg_8day_units_4w": avg_8day_units,
+                    "avg_daily_units_4w": avg_daily_units,
                     "assumed_zero_days": assumed_days_by_product[product_num],
                 }
 
@@ -4012,6 +4132,8 @@ def _register_usage_reports_endpoints(flask_app) -> None:
                     "avg_8day_usage_4w": rounded(avg_daily_usage * 8 if avg_daily_usage is not None else None),
                     "avg_weekly_usage_4w": rounded(avg_weekly_usage),
                     "avg_daily_usage_4w": rounded(avg_daily_usage, 4),
+                    "avg_8day_units_4w": avg_8day_units,
+                    "avg_daily_units_4w": avg_daily_units,
                     "velocity_band": velocity_band,
                     "days_of_supply": rounded(days_of_supply),
                     "target_days_of_supply": rounded(target_dos),
@@ -4081,7 +4203,8 @@ def _register_usage_reports_endpoints(flask_app) -> None:
                 "product_number", "description", "brand", "group", "package_size", "windows",
                 "range_start", "range_end_exclusive", "assumed_zero_days", "beginning_inventory",
                 "total_orders", "ending_inventory", "total_usage", "avg_8day_usage_4w",
-                "avg_daily_usage_4w", "velocity_band", "days_of_supply", "suggested_order_qty",
+                "avg_daily_usage_4w", "avg_8day_units_4w", "avg_daily_units_4w",
+                "velocity_band", "days_of_supply", "suggested_order_qty",
                 "unit_cost", "on_hand_value",
             )
             output = io.StringIO(newline="")
@@ -4103,6 +4226,8 @@ def _register_usage_reports_endpoints(flask_app) -> None:
                     "total_usage": None if unavailable or not usages else round(sum(usages), 2),
                     "avg_8day_usage_4w": latest.get("avg_8day_usage_4w"),
                     "avg_daily_usage_4w": latest.get("avg_daily_usage_4w"),
+                    "avg_8day_units_4w": latest.get("avg_8day_units_4w"),
+                    "avg_daily_units_4w": latest.get("avg_daily_units_4w"),
                 })
             return flask_app.response_class(
                 output.getvalue(), mimetype="text/csv",
@@ -4114,7 +4239,8 @@ def _register_usage_reports_endpoints(flask_app) -> None:
             "window_start", "window_end", "start_snapshot_date", "end_snapshot_date",
             "start_snapshot_offset_days", "end_snapshot_offset_days", "beginning_inventory",
             "total_orders", "ending_inventory", "usage", "avg_8day_usage_4w",
-            "avg_daily_usage_4w", "velocity_band", "days_of_supply", "target_days_of_supply",
+            "avg_daily_usage_4w", "avg_8day_units_4w", "avg_daily_units_4w",
+            "velocity_band", "days_of_supply", "target_days_of_supply",
             "reorder_point", "target_stock", "on_order_qty", "suggested_order_qty",
             "do_not_order", "unit_cost", "on_hand_value", "excess_qty", "excess_value",
             "assumed_zero_days", "beginning_inventory_source", "ending_inventory_source",
@@ -4713,6 +4839,11 @@ def _register_product_detail_endpoints(flask_app) -> None:
             location_label = requested_location
 
         product = _find_product_record_by_number(products_list_obj, canonical_num)
+        try:
+            unit_factors = _unit_conversion_factors()
+        except (OSError, sqlite3.Error):
+            logging.exception("Failed to load company unit conversions")
+            return jsonify({"success": False, "message": "Unable to load unit conversions."}), 503
         product_payload = {
             "product_number": canonical_num,
             "description": str((product or {}).get("Product Description") or ""),
@@ -4721,6 +4852,8 @@ def _register_product_detail_endpoints(flask_app) -> None:
             "package_size": str((product or {}).get("Product Package Size") or ""),
             "group_name": str((product or {}).get("Group Name") or ""),
             "case_count_type": str((product or {}).get("Case Count Type") or "No"),
+            "units_per_case": unit_factors.get(canonical_num),
+            "unit_conversion_scope_available": _unit_conversion_company_id() is not None,
         }
 
         price_by_date = {}
@@ -4846,6 +4979,36 @@ def _register_product_detail_endpoints(flask_app) -> None:
                 },
             }
         )
+
+    @flask_app.route("/api/products/update-units-per-case", methods=["POST"])
+    def update_units_per_case_runtime():
+        company_id = _unit_conversion_company_id()
+        if company_id is None:
+            return jsonify({"success": False, "message": "Select a company to set units per case."}), 403
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"success": False, "message": "A JSON object is required."}), 400
+        product_number = _canonical_product_number(payload.get("product_number"))
+        if not product_number:
+            return jsonify({"success": False, "message": "product_number is required."}), 400
+        if not _find_product_record_by_number(globals().get("products_list") or [], product_number):
+            return jsonify({"success": False, "message": "Product not found."}), 404
+        if "units_per_case" not in payload:
+            return jsonify({"success": False, "message": "units_per_case is required."}), 400
+        value = payload.get("units_per_case")
+        if value is None or value == "":
+            factor = None
+        else:
+            text = str(value).strip()
+            if not text.isascii() or not text.isdigit() or len(text) > 10 or not 1 <= int(text) <= 2147483647:
+                return jsonify({"success": False, "message": "Units per case must be a positive whole number."}), 400
+            factor = int(text)
+        try:
+            _set_unit_conversion_factor(company_id, product_number, factor)
+        except (OSError, sqlite3.Error):
+            logging.exception("Failed to save company unit conversion")
+            return jsonify({"success": False, "message": "Unable to save units per case."}), 503
+        return jsonify({"success": True, "units_per_case": factor})
 
     @flask_app.route("/api/products/update-case-count-type", methods=["POST"])
     def update_case_count_type_runtime():

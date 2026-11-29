@@ -8,15 +8,19 @@ import marshal
 import math
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import types
 import unittest
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from contextlib import closing
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_CEILING
 from html import escape, unescape
 from pathlib import Path
+from unittest.mock import patch
 
 from flask import Flask, jsonify, request
 
@@ -40,6 +44,9 @@ class InventoryUsageTests(unittest.TestCase):
             "_usage_prepare_inventory", "_usage_snapshot_value_prepared",
             "_usage_daily_series_for_product", "_usage_daily_summary",
             "_usage_velocity_profile", "_register_usage_reports_endpoints",
+            "_unit_conversion_company_id", "_unit_conversion_factors",
+            "_set_unit_conversion_factor", "_unit_usage_average",
+            "_find_product_record_by_number", "_register_product_detail_endpoints",
             "_rewrite_weekly_usage_display", "_rewrite_product_activity_display",
             "_rewrite_price_report_location", "_normalize_runtime_location_text",
             "_dexter_selected_location_from_headers", "_dexter_selected_restaurant_id_from_headers",
@@ -51,15 +58,18 @@ class InventoryUsageTests(unittest.TestCase):
             "date": date, "datetime": datetime, "timedelta": timedelta,
             "defaultdict": defaultdict, "bisect_left": bisect_left, "bisect_right": bisect_right,
             "math": math, "re": re, "json": json, "csv": csv, "io": io, "logging": logging,
+            "sqlite3": sqlite3, "closing": closing, "Decimal": Decimal, "ROUND_CEILING": ROUND_CEILING,
             "_html_escape": escape, "_html_unescape": unescape,
             "request": request, "jsonify": jsonify, "ROOT": Path(self.temp.name),
             "INVOICE_IMPORT_LOG_PATH": self.data_dir / "invoice_import_log.json",
             "_effective_runtime_location": lambda: "Alice",
+            "_window_filter_dates": lambda rows, window: rows,
             "products_list": [{"Product Number": "123", "Product Description": "Burger"}],
             "inventory_data": {}, "invoice_import_log": [],
         }
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), self.ns)
         self.ns["_register_usage_reports_endpoints"](self.app)
+        self.ns["_register_product_detail_endpoints"](self.app)
         self.client = self.app.test_client()
 
     def save_data(self, inventory, invoices):
@@ -268,6 +278,83 @@ class InventoryUsageTests(unittest.TestCase):
         self.assertEqual(payload["latest_averages"]["123"]["avg_daily_usage_4w"], 0)
         self.assertEqual(payload["latest_averages"]["123"]["assumed_zero_days"], 35)
 
+    def test_company_unit_factors_are_persistent_isolated_and_validated(self):
+        self.ns["products_list"].append({
+            "Product Number": "3264931", "Product Description": "Margarine",
+            "Product Package Size": "6/4 LB",
+        })
+        bhb = {"X-Dexter-Company-Id": "7", "X-Dexter-Company-Name": "Big House Burgers"}
+        other = {"X-Dexter-Company-Id": "8", "X-Dexter-Company-Name": "Other"}
+        url = "/api/products/update-units-per-case"
+        detail = "/api/products/3264931/detail"
+        self.assertEqual(self.client.get(detail, headers=bhb).get_json()["product"]["units_per_case"], 6)
+        self.assertIsNone(self.client.get(detail, headers=other).get_json()["product"]["units_per_case"])
+        self.assertEqual(self.client.post(url, json={"product_number": "3264931", "units_per_case": 12}, headers=bhb).status_code, 200)
+        self.assertEqual(self.client.get(detail, headers=bhb).get_json()["product"]["units_per_case"], 12)
+        with closing(sqlite3.connect(self.data_dir / "unit_conversions.sqlite3")) as db:
+            self.assertEqual(db.execute(
+                "SELECT units_per_case FROM unit_conversions WHERE company_id = ? AND product_number = ?",
+                (7, "3264931"),
+            ).fetchone(), (12,))
+        self.assertIsNone(self.client.get(detail, headers=other).get_json()["product"]["units_per_case"])
+        for value in (0, -1, 1.5, True, "bad", 2147483648):
+            with self.subTest(value=value):
+                self.assertEqual(self.client.post(url, json={"product_number": "3264931", "units_per_case": value}, headers=bhb).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"product_number": "3264931"}, headers=bhb).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"product_number": "3264931", "units_per_case": 6}).status_code, 403)
+        self.assertEqual(self.client.post(url, json={"product_number": "missing", "units_per_case": 6}, headers=bhb).status_code, 404)
+        self.assertEqual(self.client.post(url, json={"product_number": "3264931", "units_per_case": None}, headers=bhb).status_code, 200)
+        self.assertIsNone(self.client.get(detail, headers=bhb).get_json()["product"]["units_per_case"])
+        self.assertTrue((self.data_dir / "unit_conversions.sqlite3").exists())
+
+    def test_weekly_converted_units_and_csv_follow_displayed_averages(self):
+        headers = {"X-Dexter-Company-Id": "7", "X-Dexter-Company-Name": "Big House Burgers"}
+        self.ns["products_list"] = [{"Product Number": "3264931", "Product Description": "Margarine"}]
+        self.ns["invoice_import_log"] = [
+            {"location": "Alice", "delivery_date": "2026-01-04", "products": {"3264931": 0.64}},
+        ]
+        url = "/api/reports/weekly-usage?start_date=2026-01-04&end_date=2026-01-10"
+        row = self.client.get(url, headers=headers).get_json()["rows"][0]
+        self.assertEqual((row["avg_8day_usage_4w"], row["avg_daily_usage_4w"]), (0.73, 0.0914))
+        self.assertEqual((row["avg_8day_units_4w"], row["avg_daily_units_4w"]), (5, 1))
+        for layout in ("summary", "windows"):
+            csv_url = url.replace("weekly-usage?", "weekly-usage/export?layout=" + layout + "&")
+            rows = list(csv.DictReader(io.StringIO(self.client.get(csv_url, headers=headers).get_data(as_text=True))))
+            self.assertEqual((rows[0]["avg_8day_units_4w"], rows[0]["avg_daily_units_4w"]), ("5", "1"))
+        other = {"X-Dexter-Company-Id": "8", "X-Dexter-Company-Name": "Other"}
+        row = self.client.get(url, headers=other).get_json()["rows"][0]
+        self.assertIsNone(row["avg_8day_units_4w"])
+        self.assertIsNone(row["avg_daily_units_4w"])
+        csv_url = url.replace("weekly-usage?", "weekly-usage/export?")
+        other_rows = list(csv.DictReader(io.StringIO(self.client.get(csv_url, headers=other).get_data(as_text=True))))
+        self.assertEqual((other_rows[0]["avg_8day_units_4w"], other_rows[0]["avg_daily_units_4w"]), ("", ""))
+        extended = url.replace("2026-01-10", "2026-02-07")
+        payload = self.client.get(extended, headers=headers).get_json()
+        self.assertEqual(payload["rows"][0]["avg_8day_units_4w"], 5)
+        self.assertEqual(payload["latest_averages"]["3264931"]["avg_8day_units_4w"], 0)
+        csv_url = extended.replace("weekly-usage?", "weekly-usage/export?")
+        summary = list(csv.DictReader(io.StringIO(self.client.get(csv_url, headers=headers).get_data(as_text=True))))
+        self.assertEqual((summary[0]["avg_8day_units_4w"], summary[0]["avg_daily_units_4w"]), ("0", "0"))
+        self.assertEqual(self.ns["_unit_usage_average"](0.5, 6), 3)
+        self.assertEqual(self.ns["_unit_usage_average"](0, 6), 0)
+        self.assertIsNone(self.ns["_unit_usage_average"](None, 6))
+
+    def test_unit_conversion_storage_errors_are_reported(self):
+        headers = {"X-Dexter-Company-Id": "7", "X-Dexter-Company-Name": "Big House Burgers"}
+        def fail():
+            raise sqlite3.OperationalError("disk unavailable")
+        with patch.dict(self.ns, {"_unit_conversion_factors": fail}), self.assertLogs(level="ERROR"):
+            detail = self.client.get("/api/products/123/detail", headers=headers)
+            report = self.client.get(
+                "/api/reports/weekly-usage?start_date=2026-01-04&end_date=2026-01-10", headers=headers,
+            )
+            update = self.client.post(
+                "/api/products/update-units-per-case", headers=headers,
+                json={"product_number": "123", "units_per_case": 6},
+            )
+        self.assertEqual((detail.status_code, report.status_code, update.status_code), (503, 503, 503))
+        self.assertIn("Unable to save", update.get_json()["message"])
+
     def test_weekly_prices_use_latest_matching_invoice_at_each_window_end(self):
         self.ns["inventory_data"] = {"Alice": {
             "2026-01-04": {"123": 10}, "2026-01-18": {"123": 10},
@@ -458,6 +545,8 @@ const row = (id, begin, end, usage, avg, covered) => ({
     window_start: '2026-01-01', window_end: '2026-01-03',
     beginning_inventory: begin, ending_inventory: end, total_orders: 2,
     usage, avg_8day_usage_4w: avg, avg_daily_usage_4w: avg === null ? null : avg / 2,
+    avg_8day_units_4w: avg === null ? null : Math.ceil(avg * 6),
+    avg_daily_units_4w: avg === null ? null : Math.ceil(avg / 2 * 6),
     usage_summary: {covered_days: covered, unavailable_days: 2 - covered, assumed_zero_days: 0}
 });
 const data = {location: 'Alice', start_date: '2026-01-01', end_date: '2026-01-02',
@@ -478,19 +567,23 @@ if (!container.innerHTML.includes('Windows Used:</strong> 1') ||
 function checkHeaders() {
     const header = container.innerHTML.match(/<thead><tr[^>]*>([\s\S]*?)<\/tr>/)[1];
     const names = [...header.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map(match => match[1]);
-    if (names.slice(0, 5).join('|') !== 'Product #|Description|Avg 8-Day (Latest 4w)|Avg Daily (Latest 4w)|Group') {
+    if (names.slice(0, 7).join('|') !== 'Product #|Description|Avg 8-Day (Latest 4w)|Avg Daily (Latest 4w)|Avg 8-Day Units|Avg Daily Units|Group') {
         throw Error('wrong column order: ' + names.join('|'));
     }
 }
 checkHeaders();
-if (cells('missing').slice(2).join('|') !== '—|—||1|2026-01-01|2026-01-03|0|—|2|—|—') throw Error('missing displayed as zero');
-if (cells('zero').slice(2).join('|') !== '0|0||1|2026-01-01|2026-01-03|0|0|2|0|0') throw Error('valid zero lost');
-if (cells('partial').slice(2).join('|') !== '0.5|0.25||1|2026-01-01|2026-01-03|0|3|2|2|—') throw Error('summary values misaligned');
+if (cells('missing').slice(2).join('|') !== '—|—|—|—||1|2026-01-01|2026-01-03|0|—|2|—|—') throw Error('missing displayed as zero');
+if (cells('zero').slice(2).join('|') !== '0|0|0|0||1|2026-01-01|2026-01-03|0|0|2|0|0') throw Error('valid zero lost');
+if (cells('partial').slice(2).join('|') !== '0.5|0.25|3|2||1|2026-01-01|2026-01-03|0|3|2|2|—') throw Error('summary values misaligned');
+data.latest_averages = {partial: {avg_8day_usage_4w: 0, avg_daily_usage_4w: 0,
+                                  avg_8day_units_4w: 0, avg_daily_units_4w: 0, assumed_zero_days: 0}};
+context.displayWeeklyUsageReport(data);
+if (cells('partial').slice(2, 6).join('|') !== '0|0|0|0') throw Error('latest summary values ignored');
 context.currentWeeklyUsageView = 'raw';
 context.displayWeeklyUsageReport(data);
 checkHeaders();
-if (cells('missing').slice(2).join('|') !== '—|—||2026-01-01|2026-01-03|0|—|2|—|—') throw Error('raw missing displayed as zero');
-if (cells('partial').slice(2).join('|') !== '0.5|0.25||2026-01-01|2026-01-03|0|3|2|2|1') throw Error('raw values misaligned');
+if (cells('missing').slice(2).join('|') !== '—|—|—|—||2026-01-01|2026-01-03|0|—|2|—|—') throw Error('raw missing displayed as zero');
+if (cells('partial').slice(2).join('|') !== '0.5|0.25|3|2||2026-01-01|2026-01-03|0|3|2|2|1') throw Error('raw values misaligned');
 data.windows_used = [{}, {}];
 data.windows_skipped = [{window_start: '2026-01-01', window_end: '2026-01-02'}];
 context.displayWeeklyUsageReport(data);
@@ -501,6 +594,63 @@ if (!container.innerHTML.includes('Windows Used:</strong> 2') ||
             [node, "-e", script], input=json.dumps(rewritten[start:end]),
             text=True, capture_output=True,
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_product_detail_displays_editable_company_factor(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required")
+        source = (ROOT / "Inventory Control 3" / "app.py").read_text(encoding="utf-8-sig")
+        tree = ast.parse(source)
+        detail = next(ast.literal_eval(item.value) for item in tree.body
+                      if isinstance(item, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "PRODUCT_DETAIL_SCRIPT"
+                              for target in item.targets))
+        script = r"""
+const vm = require('vm');
+const source = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+new vm.Script(source.replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''));
+const start = source.indexOf('function renderProductDetail(payload) {');
+const end = source.indexOf('async function postJson(', start);
+const root = {};
+const context = {state: {productNumber: '3264931', windowKey: 'week', locationScope: 'current'},
+                 document: {getElementById: () => root}, escapeHtml: x => String(x || ''),
+                 currentWindowTitle: () => 'Past Week', isAllLocationsMode: () => false,
+                 renderChart: () => {}};
+vm.createContext(context);
+vm.runInContext(source.slice(start, end), context);
+context.renderProductDetail({product: {package_size: '6/4 LB', units_per_case: 6,
+                                       unit_conversion_scope_available: true}, summary: {total_order_qty: 0}});
+if (!root.innerHTML.includes('6/4 LB') ||
+    !root.innerHTML.includes('id="ic3UnitsPerCase" type="number" min="1" max="2147483647" step="1" value="6"') ||
+    !root.innerHTML.includes('Save Units per Case')) throw Error('missing factor editor');
+context.renderProductDetail({product: {unit_conversion_scope_available: false}, summary: {total_order_qty: 0}});
+if (!root.innerHTML.includes('Select a company to set a conversion.')) throw Error('missing scope warning');
+let handler;
+const input = {value: '0'}, status = {}, calls = [];
+context.document.addEventListener = (name, callback) => { if (name === 'click') handler = callback; };
+context.document.getElementById = id => id === 'ic3UnitsPerCase' ? input : status;
+context.postJson = (url, payload) => { calls.push({url, payload}); return Promise.resolve(); };
+context.showToast = () => {};
+context.loadProductDetail = () => {};
+const clickStart = source.indexOf("document.addEventListener('click', function (event) {");
+const clickEnd = source.indexOf('const runInstall = function () {', clickStart);
+vm.runInContext(source.slice(clickStart, clickEnd), context);
+function save() {
+    handler({target: {id: 'ic3SaveUnitsPerCase', closest: () => null}, preventDefault: () => {}});
+}
+save();
+if (calls.length || !status.textContent.includes('positive whole number')) throw Error('invalid factor accepted');
+input.value = '6';
+save();
+input.value = '';
+save();
+if (calls.length !== 2 || calls[0].url !== '/api/products/update-units-per-case' ||
+    calls[0].payload.units_per_case !== '6' || calls[1].payload.units_per_case !== null) {
+    throw Error('factor save or removal not sent');
+}
+"""
+        result = subprocess.run([node, "-e", script], input=json.dumps(detail), text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_predictive_invalid_sources_fail_explicitly_and_zero_usage_is_valid(self):

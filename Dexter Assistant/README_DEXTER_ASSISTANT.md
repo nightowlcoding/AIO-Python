@@ -118,6 +118,15 @@ product activity reports do not make this zero-count assumption.
 retains signed usage and exposes estimates/unavailable days in `usage_summary`.
 Clients must handle null values when counts cannot establish usage.
 
+To display individual-unit usage in the weekly report, open a product number
+and save its **Units per case** in Product Information, using Package Size as
+a reference. The factor applies to that product across the selected company,
+not other companies. Leave it blank to remove the conversion, then regenerate
+the report. Products without a factor show unavailable unit values.
+The 8-day and daily unit averages multiply the displayed case averages by the
+factor and round up to whole units; both report views and weekly CSV layouts
+include them. Big House Burgers product 3264931 is initially set to 6.
+
 In the Product Activity report, select a shortened description to show its full
 text, and scroll horizontally to view the date columns. On narrow screens, only
 the product number stays fixed while scrolling so the dates remain visible.
