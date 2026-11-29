@@ -126,6 +126,8 @@ the report. Products without a factor show unavailable unit values.
 The 8-day and daily unit averages multiply the displayed case averages by the
 factor and round up to whole units; both report views and weekly CSV layouts
 include them. Big House Burgers product 3264931 is initially set to 6.
+When Dexter has a selected location, Product Information is restricted to that
+location; switch locations in Dexter to view another location.
 
 In the Product Activity report, select a shortened description to show its full
 text, and scroll horizontally to view the date columns. On narrow screens, only

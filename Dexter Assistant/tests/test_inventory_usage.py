@@ -307,6 +307,18 @@ class InventoryUsageTests(unittest.TestCase):
         self.assertIsNone(self.client.get(detail, headers=bhb).get_json()["product"]["units_per_case"])
         self.assertTrue((self.data_dir / "unit_conversions.sqlite3").exists())
 
+    def test_product_detail_respects_selected_location_scope(self):
+        self.ns["app"] = self.app
+        self.ns["_install_dexter_location_guard_patch"]()
+        headers = {"X-Dexter-Restaurant-Location": "Alice"}
+        url = "/api/products/123/detail"
+        detail = self.client.get(url + "?location=Alice", headers=headers)
+        self.assertEqual(detail.status_code, 200)
+        self.assertTrue(detail.get_json()["location_scope_locked"])
+        self.assertEqual(self.client.get(url + "?location=__all__", headers=headers).status_code, 403)
+        self.assertEqual(self.client.get(url + "?location=Kingsville", headers=headers).status_code, 403)
+        self.assertFalse(self.client.get(url).get_json()["location_scope_locked"])
+
     def test_weekly_converted_units_and_csv_follow_displayed_averages(self):
         headers = {"X-Dexter-Company-Id": "7", "X-Dexter-Company-Name": "Big House Burgers"}
         self.ns["products_list"] = [{"Product Number": "3264931", "Product Description": "Margarine"}]
@@ -620,12 +632,17 @@ const context = {state: {productNumber: '3264931', windowKey: 'week', locationSc
 vm.createContext(context);
 vm.runInContext(source.slice(start, end), context);
 context.renderProductDetail({product: {package_size: '6/4 LB', units_per_case: 6,
-                                       unit_conversion_scope_available: true}, summary: {total_order_qty: 0}});
+                                       unit_conversion_scope_available: true}, summary: {total_order_qty: 0},
+                             location_scope_locked: true});
 if (!root.innerHTML.includes('6/4 LB') ||
     !root.innerHTML.includes('id="ic3UnitsPerCase" type="number" min="1" max="2147483647" step="1" value="6"') ||
     !root.innerHTML.includes('Save Units per Case')) throw Error('missing factor editor');
+if (!/data-scope="all"[^>]* disabled>All Locations/.test(root.innerHTML) ||
+    !root.innerHTML.includes('Switch locations in Dexter')) throw Error('scoped all-locations control is available');
 context.renderProductDetail({product: {unit_conversion_scope_available: false}, summary: {total_order_qty: 0}});
 if (!root.innerHTML.includes('Select a company to set a conversion.')) throw Error('missing scope warning');
+if (!/data-scope="all"[^>]*>All Locations/.test(root.innerHTML) ||
+    /data-scope="all"[^>]* disabled>All Locations/.test(root.innerHTML)) throw Error('unscoped all-locations control is disabled');
 let handler;
 const input = {value: '0'}, status = {}, calls = [];
 context.document.addEventListener = (name, callback) => { if (name === 'click') handler = callback; };
@@ -649,6 +666,29 @@ if (calls.length !== 2 || calls[0].url !== '/api/products/update-units-per-case'
     calls[0].payload.units_per_case !== '6' || calls[1].payload.units_per_case !== null) {
     throw Error('factor save or removal not sent');
 }
+const urls = [], messages = [];
+const loader = {
+    state: {productNumber: '123', windowKey: 'week', locationScope: 'all'},
+    document: {querySelector: () => null, getElementById: () => null},
+    window: {scrollY: 0}, guessCurrentLocation: () => 'Alice', ensureProductDetailTab: () => {},
+    effectiveLocationParam: () => loader.state.locationScope === 'all' ? '__all__' : 'Alice',
+    showToast: msg => messages.push(msg), renderProductDetail: payload => { loader.rendered = payload; },
+    fetch: async url => {
+        urls.push(url);
+        return urls.length === 1
+            ? {status: 403, ok: false, json: async () => ({success: false})}
+            : {status: 200, ok: true, json: async () => ({success: true})};
+    }
+};
+vm.createContext(loader);
+const loadStart = source.indexOf('async function loadProductDetail(');
+vm.runInContext(source.slice(loadStart, clickStart), loader);
+loader.loadProductDetail('123', 'week').then(() => {
+    if (urls.length !== 2 || !urls[0].includes('location=__all__') ||
+        !urls[1].includes('location=Alice') || !loader.rendered.success || !messages.length) {
+        throw Error('forbidden all-locations request did not recover');
+    }
+}).catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run([node, "-e", script], input=json.dumps(detail), text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

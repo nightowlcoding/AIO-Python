@@ -2273,6 +2273,7 @@ PRODUCT_DETAIL_SCRIPT = r"""
         const nickname = String(product.nickname || '');
         const locationLabel = String(payload.location_label || payload.location || state.location || '').trim();
         const editDisabled = isAllLocationsMode();
+        const locationScopeLocked = Boolean(payload.location_scope_locked);
 
         let html = '';
         html += '<div style="display:grid; grid-template-columns: repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-bottom:12px;">';
@@ -2291,9 +2292,12 @@ PRODUCT_DETAIL_SCRIPT = r"""
 
         html += '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;">';
         html += '<button class="btn ic3LocationScopeBtn" data-scope="current" style="background:' + (state.locationScope === 'current' ? '#1f2937' : '#e5e7eb') + '; color:' + (state.locationScope === 'current' ? '#fff' : '#111827') + ';">Current Location</button>';
-        html += '<button class="btn ic3LocationScopeBtn" data-scope="all" style="background:' + (state.locationScope === 'all' ? '#1f2937' : '#e5e7eb') + '; color:' + (state.locationScope === 'all' ? '#fff' : '#111827') + ';">All Locations</button>';
+        html += '<button class="btn ic3LocationScopeBtn" data-scope="all" style="background:' + (state.locationScope === 'all' ? '#1f2937' : '#e5e7eb') + '; color:' + (state.locationScope === 'all' ? '#fff' : '#111827') + ';"' + (locationScopeLocked ? ' disabled' : '') + '>All Locations</button>';
         html += '<span style="font-size:12px; color:#64748b;">Scope: <strong>' + escapeHtml(locationLabel || '-') + '</strong></span>';
         html += '</div>';
+        if (locationScopeLocked) {
+            html += '<div style="font-size:12px; color:#64748b; margin-bottom:12px;">Switch locations in Dexter to view another location.</div>';
+        }
 
         html += '<div style="display:flex; align-items:end; gap:8px; flex-wrap:wrap; margin-bottom:12px;">';
         html += '<div><label style="display:block; font-size:12px; color:#64748b;">Nickname</label>';
@@ -2440,6 +2444,11 @@ PRODUCT_DETAIL_SCRIPT = r"""
         try {
             const response = await fetch(url);
             const payload = await response.json();
+            if (response.status === 403 && state.locationScope === 'all') {
+                state.locationScope = 'current';
+                showToast('All Locations is unavailable for the selected location.', 'warn');
+                return loadProductDetail(productNumber, windowKey);
+            }
             if (!response.ok || !payload.success) {
                 throw new Error(payload.message || 'Unable to load product detail.');
             }
@@ -4961,6 +4970,7 @@ def _register_product_detail_endpoints(flask_app) -> None:
                 "success": True,
                 "location": requested_location,
                 "location_label": location_label,
+                "location_scope_locked": bool(_dexter_selected_location_from_headers()),
                 "window": window_key,
                 "start_date": start_date or None,
                 "end_date": end_date or None,

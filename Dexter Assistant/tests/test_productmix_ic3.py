@@ -41,6 +41,7 @@ class IC3ReportPeriodTests(unittest.TestCase):
                 "request": request,
                 "_safe_parse_date": self.parse_date,
                 "_effective_runtime_location": lambda: "Kingsville",
+                "_dexter_selected_location_from_headers": lambda: "",
                 "_canonical_product_number": lambda value: str(value).removesuffix(".0"),
                 "_find_product_record_by_number": lambda products, number: {"Product Description": "Beef Cutlet"},
                 "_unit_conversion_factors": lambda: {},
